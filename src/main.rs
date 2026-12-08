@@ -9,7 +9,7 @@ mod plot;
 mod scan;
 
 use std::cell::{Cell, RefCell};
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -18,8 +18,9 @@ use gtk::cairo;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{
-    Application, ApplicationWindow, Box as GtkBox, Button, DrawingArea, EventControllerScroll,
-    EventControllerScrollFlags, GestureClick, GestureDrag, HeaderBar, Label, Orientation, Spinner,
+    Application, ApplicationWindow, Box as GtkBox, Button, DrawingArea, EventControllerMotion,
+    EventControllerScroll, EventControllerScrollFlags, GestureClick, GestureDrag, HeaderBar, Label,
+    Orientation, Spinner,
 };
 use gtk4 as gtk;
 
@@ -42,6 +43,7 @@ struct Model {
     error: RefCell<Option<String>>,
     zoom: Cell<f64>,
     pan: Cell<(f64, f64)>,
+    cursor: Cell<Option<(f64, f64)>>,
 }
 
 impl Default for Model {
@@ -52,6 +54,7 @@ impl Default for Model {
             error: RefCell::new(None),
             zoom: Cell::new(1.0),
             pan: Cell::new((0.0, 0.0)),
+            cursor: Cell::new(None),
         }
     }
 }
@@ -112,6 +115,25 @@ fn build_ui(app: &Application) {
             draw(area, cr, width, height, &model);
         });
     }
+
+    let motion = EventControllerMotion::new();
+    {
+        let model = model.clone();
+        let area = area.clone();
+        motion.connect_motion(move |_, x, y| {
+            model.cursor.set(Some((x, y)));
+            area.queue_draw();
+        });
+    }
+    {
+        let model = model.clone();
+        let area = area.clone();
+        motion.connect_leave(move |_| {
+            model.cursor.set(None);
+            area.queue_draw();
+        });
+    }
+    area.add_controller(motion);
 
     let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
     {
@@ -337,8 +359,27 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
         }
     }
 
-    // Rays and host dots.
+    // Visible dots and the one under the pointer, if any.
     let count = report.hosts.len();
+    let dots: Vec<(usize, f64, f64)> = report
+        .hosts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, host)| {
+            let angle = plot::angle_for(index, count);
+            let radius = plot::radius_for(host.rtt_secs, max_rtt, r_min, r_max);
+            let x = cx + radius * angle.cos();
+            let y = cy + radius * angle.sin();
+            ((0.0..=w).contains(&x) && (0.0..=h).contains(&y)).then_some((index, x, y))
+        })
+        .collect();
+    let points: Vec<(f64, f64)> = dots.iter().map(|&(_, x, y)| (x, y)).collect();
+    let hovered = model
+        .cursor
+        .get()
+        .and_then(|cursor| plot::hit_test(&points, cursor, 10.0).map(|slot| dots[slot].0));
+
+    // Rays and host dots.
     for (index, host) in report.hosts.iter().enumerate() {
         let angle = plot::angle_for(index, count);
         let radius = plot::radius_for(host.rtt_secs, max_rtt, r_min, r_max);
@@ -360,16 +401,23 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
         cr.arc(x, y, 5.0, 0.0, TAU);
         let _ = cr.fill();
 
+        if hovered == Some(index) {
+            cr.set_source_rgba(ACCENT.0, ACCENT.1, ACCENT.2, 0.35);
+            cr.set_line_width(2.0);
+            cr.new_path();
+            cr.arc(x, y, 9.0, 0.0, TAU);
+            let _ = cr.stroke();
+        }
+
+        let ip = host.ip.to_string();
         let label = match &host.name {
-            Some(name) if name != &host.ip.to_string() => {
-                format!("{name}\n{}\n{:.1} ms", host.ip, host.rtt_secs * 1000.0)
-            }
-            _ => format!("{}\n{:.1} ms", host.ip, host.rtt_secs * 1000.0),
+            Some(name) if !name.is_empty() && name != &ip => name.as_str(),
+            _ => ip.as_str(),
         };
         let label_radius = radius + 26.0;
         let label_x = cx + label_radius * angle.cos();
         let label_y = cy + label_radius * angle.sin();
-        draw_centered_text(cr, &label, label_x, label_y, text_color, 11.0, w, h);
+        draw_centered_text(cr, label, label_x, label_y, text_color, 11.0, w, h);
     }
 
     // Center = this machine.
@@ -408,6 +456,98 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
     cr.set_font_size(10.0);
     cr.move_to(12.0, h - 12.0);
     let _ = cr.show_text(&format!("Interface: {}", report.subnet.interface));
+
+    // Hover tooltip, drawn last so it sits on top of everything else.
+    if let Some(index) = hovered {
+        let host = &report.hosts[index];
+        let name = match &host.name {
+            Some(name) if !name.is_empty() => name.clone(),
+            _ => "(unnamed host)".to_string(),
+        };
+        let lines = [
+            name,
+            format!("IP:  {}", host.ip),
+            format!("RTT: {:.1} ms", host.rtt_secs * 1000.0),
+        ];
+        let dark_theme = (fr + fg + fb) / 3.0 > 0.5;
+        let (background, foreground) = if dark_theme {
+            ((0.09, 0.09, 0.11, 0.96), (0.96, 0.96, 0.96, 1.0))
+        } else {
+            ((0.99, 0.99, 0.99, 0.97), (0.10, 0.10, 0.10, 1.0))
+        };
+        let (cursor_x, cursor_y) = model.cursor.get().unwrap_or((cx, cy));
+        draw_tooltip(
+            cr, &lines, cursor_x, cursor_y, background, foreground, 11.0, w, h,
+        );
+    }
+}
+
+/// Draw a rounded tooltip box with `lines` near `(x, y)`, clamped to the canvas.
+fn draw_tooltip(
+    cr: &cairo::Context,
+    lines: &[String],
+    x: f64,
+    y: f64,
+    background: (f64, f64, f64, f64),
+    color: (f64, f64, f64, f64),
+    size: f64,
+    canvas_w: f64,
+    canvas_h: f64,
+) {
+    if lines.is_empty() {
+        return;
+    }
+
+    cr.set_font_size(size);
+    let widths: Vec<f64> = lines
+        .iter()
+        .map(|line| {
+            cr.text_extents(line)
+                .map(|extents| extents.width())
+                .unwrap_or(0.0)
+        })
+        .collect();
+    let max_width = widths.iter().copied().fold(0.0, f64::max);
+
+    let pad_x = 10.0;
+    let pad_y = 8.0;
+    let line_height = size * 1.35;
+    let box_w = max_width + pad_x * 2.0;
+    let box_h = line_height * lines.len() as f64 + pad_y * 2.0;
+
+    let mut box_x = x + 16.0;
+    let mut box_y = y + 16.0;
+    if box_x + box_w > canvas_w - 8.0 {
+        box_x = (x - box_w - 16.0).max(8.0);
+    }
+    if box_y + box_h > canvas_h - 8.0 {
+        box_y = (y - box_h - 16.0).max(8.0);
+    }
+
+    rounded_rect(cr, box_x, box_y, box_w, box_h, 6.0);
+    cr.set_source_rgba(background.0, background.1, background.2, background.3);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(color.0, color.1, color.2, 0.25);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    cr.set_source_rgba(color.0, color.1, color.2, color.3);
+    for (index, line) in lines.iter().enumerate() {
+        let baseline = box_y + pad_y + size + line_height * index as f64;
+        cr.move_to(box_x + pad_x, baseline);
+        let _ = cr.show_text(line);
+    }
+}
+
+/// Build a rounded-rectangle path for a tooltip box.
+fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    let r = radius.min(w / 2.0).min(h / 2.0);
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+    cr.arc(x + r, y + h - r, r, FRAC_PI_2, PI);
+    cr.arc(x + r, y + r, r, PI, PI + FRAC_PI_2);
+    cr.close_path();
 }
 
 /// Draw multi-line text centered at `(x, y)` with the given color and size.

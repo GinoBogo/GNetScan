@@ -52,6 +52,20 @@ pub fn angle_for(index: usize, count: usize) -> f64 {
     -FRAC_PI_2 + TAU * index as f64 / count as f64
 }
 
+/// Index of the point closest to `cursor`, provided it lies within `max_distance`.
+pub fn hit_test(points: &[(f64, f64)], cursor: (f64, f64), max_distance: f64) -> Option<usize> {
+    points
+        .iter()
+        .enumerate()
+        .map(|(index, (x, y))| {
+            let distance = ((x - cursor.0).powi(2) + (y - cursor.1).powi(2)).sqrt();
+            (index, distance)
+        })
+        .filter(|(_, distance)| *distance <= max_distance)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +128,27 @@ mod tests {
         assert_eq!(zoom_by(1.0, 0.0), 1.0);
         assert_eq!(zoom_by(1.0, -100.0), MAX_ZOOM);
         assert_eq!(zoom_by(1.0, 100.0), MIN_ZOOM);
+    }
+
+    /// The closest point within the threshold wins.
+    #[test]
+    fn hit_test_picks_nearest_point() {
+        let points = [(10.0, 10.0), (20.0, 20.0), (30.0, 30.0)];
+        assert_eq!(hit_test(&points, (21.0, 19.0), 10.0), Some(1));
+        assert_eq!(hit_test(&points, (9.0, 11.0), 10.0), Some(0));
+    }
+
+    /// Points beyond the threshold are ignored.
+    #[test]
+    fn hit_test_respects_threshold() {
+        let points = [(10.0, 10.0)];
+        assert_eq!(hit_test(&points, (100.0, 100.0), 10.0), None);
+        assert_eq!(hit_test(&points, (0.0, 0.0), 20.0), Some(0));
+    }
+
+    /// An empty point list never matches.
+    #[test]
+    fn hit_test_empty_list() {
+        assert_eq!(hit_test(&[], (0.0, 0.0), 10.0), None);
     }
 }
