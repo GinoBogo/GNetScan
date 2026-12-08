@@ -78,6 +78,9 @@ mod tests {
             name: None,
             rtt_secs,
             os: None,
+            os_guess: None,
+            vendor: None,
+            vendor_note: None,
         }
     }
 

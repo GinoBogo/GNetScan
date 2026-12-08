@@ -5,6 +5,7 @@
 //! Version: 0.1.0
 //! License: MIT
 
+mod identify;
 mod plot;
 mod scan;
 
@@ -262,10 +263,13 @@ fn start_scan(state: &Rc<State>) {
     std::thread::spawn(move || {
         let result = scan::detect_subnet().and_then(|subnet| {
             scan::run_scan(&subnet.cidr, deep).map(|output| {
-                let hosts = scan::parse_nmap_output(&output)
+                let mut hosts: Vec<Host> = scan::parse_nmap_output(&output)
                     .into_iter()
                     .filter(|host| host.ip != subnet.address)
                     .collect();
+                if deep {
+                    identify::enrich(&mut hosts, &subnet.interface);
+                }
                 Report { subnet, hosts }
             })
         });
@@ -486,6 +490,12 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
         ];
         if let Some(os) = &host.os {
             lines.push(format!("OS:  {os}"));
+        }
+        if let Some(guess) = &host.os_guess {
+            lines.push(format!("OS guess: {guess}"));
+        }
+        if let Some(vendor) = &host.vendor {
+            lines.push(format!("Vendor: {vendor}"));
         }
         let dark_theme = (fr + fg + fb) / 3.0 > 0.5;
         let (background, foreground) = if dark_theme {

@@ -9,6 +9,11 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 
+/// Ports probed by deep scans; fewer ports are faster but lower the OS hit rate.
+const OS_TOP_PORTS: u16 = 200;
+/// Per-host time cap for deep scans, bounding heavily filtered hosts.
+const OS_HOST_TIMEOUT: &str = "30s";
+
 /// A host discovered by nmap.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Host {
@@ -18,6 +23,12 @@ pub struct Host {
     pub rtt_secs: f64,
     /// Operating system reported by deep scans (`-O`); `None` otherwise.
     pub os: Option<String>,
+    /// TTL-based OS family guess, filled when nmap found no OS.
+    pub os_guess: Option<String>,
+    /// MAC vendor from the ARP/OUI tables, filled during deep scans.
+    pub vendor: Option<String>,
+    /// Attribution note when the MAC is shared or proxy-ARP'd.
+    pub vendor_note: Option<String>,
 }
 
 /// Local interface and the subnet that will be scanned.
@@ -85,8 +96,9 @@ fn local_hostname() -> String {
 
 /// Run nmap against `cidr`, optionally with OS detection when `deep` is set.
 ///
-/// Normal scans use `-sn`; deep scans use `-O --osscan-guess` and are launched
-/// through `pkexec` when not running as root, which prompts for authentication.
+/// Normal scans use `-sn`. Deep scans use `-O --osscan-guess` with a faster
+/// profile (`-T4`, limited top ports, per-host timeout) and are launched through
+/// `pkexec` when not running as root, which prompts for authentication.
 pub fn run_scan(cidr: &str, deep: bool) -> Result<String, String> {
     let escalated = deep && !is_root();
     let mut command = if escalated {
@@ -98,7 +110,18 @@ pub fn run_scan(cidr: &str, deep: bool) -> Result<String, String> {
     };
 
     if deep {
-        command.arg("-O").arg("--osscan-guess");
+        command
+            .arg("-O")
+            .arg("--osscan-guess")
+            .arg("--osscan-limit")
+            .arg("--defeat-rst-ratelimit")
+            .arg("-T4")
+            .arg("--max-retries")
+            .arg("2")
+            .arg("--host-timeout")
+            .arg(OS_HOST_TIMEOUT)
+            .arg("--top-ports")
+            .arg(OS_TOP_PORTS.to_string());
     } else {
         command.arg("-sn");
     }
@@ -154,6 +177,9 @@ pub fn parse_nmap_output(output: &str) -> Vec<Host> {
                 name,
                 rtt_secs: 0.0,
                 os: None,
+                os_guess: None,
+                vendor: None,
+                vendor_note: None,
             });
             os_rank = u8::MAX;
         } else if line.starts_with("Host is up") {
