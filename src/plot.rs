@@ -77,6 +77,7 @@ mod tests {
             ip: Ipv4Addr::LOCALHOST,
             name: None,
             rtt_secs,
+            os: None,
         }
     }
 

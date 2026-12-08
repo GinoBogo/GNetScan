@@ -6,15 +6,18 @@
 //! License: MIT
 
 use std::net::Ipv4Addr;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 
-/// A host discovered by `nmap -sn`.
+/// A host discovered by nmap.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Host {
     pub ip: Ipv4Addr,
     pub name: Option<String>,
     /// Round-trip time in seconds; 0.0 when nmap reported no latency.
     pub rtt_secs: f64,
+    /// Operating system reported by deep scans (`-O`); `None` otherwise.
+    pub os: Option<String>,
 }
 
 /// Local interface and the subnet that will be scanned.
@@ -80,17 +83,42 @@ fn local_hostname() -> String {
         .unwrap_or_else(|| "This PC".to_string())
 }
 
-/// Run `nmap -sn <cidr>` and return its stdout.
-pub fn run_scan(cidr: &str) -> Result<String, String> {
-    let output = Command::new("nmap")
-        .arg("-sn")
-        .arg(cidr)
-        .env("LANG", "C")
-        .output()
-        .map_err(|e| format!("could not run nmap: {e}"))?;
+/// Run nmap against `cidr`, optionally with OS detection when `deep` is set.
+///
+/// Normal scans use `-sn`; deep scans use `-O --osscan-guess` and are launched
+/// through `pkexec` when not running as root, which prompts for authentication.
+pub fn run_scan(cidr: &str, deep: bool) -> Result<String, String> {
+    let escalated = deep && !is_root();
+    let mut command = if escalated {
+        let mut command = Command::new("pkexec");
+        command.arg("nmap");
+        command
+    } else {
+        Command::new("nmap")
+    };
+
+    if deep {
+        command.arg("-O").arg("--osscan-guess");
+    } else {
+        command.arg("-sn");
+    }
+
+    let output = command.arg(cidr).env("LANG", "C").output().map_err(|e| {
+        if escalated {
+            format!("deep scan authorization failed or was cancelled: {e}")
+        } else {
+            format!("could not run nmap: {e}")
+        }
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if escalated
+            && (matches!(output.status.code(), Some(126 | 127))
+                || stderr.contains("root privileges"))
+        {
+            return Err("deep scan authorization failed or was cancelled".to_string());
+        }
         return Err(format!(
             "nmap exited with {}: {}",
             output.status,
@@ -101,10 +129,18 @@ pub fn run_scan(cidr: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Parse the text output of `nmap -sn`.
+/// Whether the current process runs as root.
+fn is_root() -> bool {
+    std::fs::metadata("/proc/self")
+        .map(|meta| meta.uid() == 0)
+        .unwrap_or(false)
+}
+
+/// Parse normal and deep nmap output into hosts.
 pub fn parse_nmap_output(output: &str) -> Vec<Host> {
     let mut hosts = Vec::new();
     let mut current: Option<Host> = None;
+    let mut os_rank = u8::MAX;
 
     for line in output.lines() {
         let line = line.trim();
@@ -117,11 +153,20 @@ pub fn parse_nmap_output(output: &str) -> Vec<Host> {
                 ip,
                 name,
                 rtt_secs: 0.0,
+                os: None,
             });
+            os_rank = u8::MAX;
         } else if line.starts_with("Host is up") {
             if let Some(host) = current.as_mut() {
                 if let Some(rtt) = parse_latency(line) {
                     host.rtt_secs = rtt;
+                }
+            }
+        } else if let Some((rank, os)) = parse_os(line) {
+            if let Some(host) = current.as_mut() {
+                if rank < os_rank {
+                    host.os = Some(os);
+                    os_rank = rank;
                 }
             }
         }
@@ -156,6 +201,32 @@ fn parse_latency(line: &str) -> Option<f64> {
     let rest = &line[line.find('(')? + 1..];
     let value = rest.strip_suffix(" latency).")?.strip_suffix('s')?;
     value.trim().parse().ok()
+}
+
+/// Parse an OS line, returning a priority (lower wins) and the OS text.
+///
+/// `OS details` beats `Aggressive OS guesses`, which beats `Running`.
+fn parse_os(line: &str) -> Option<(u8, String)> {
+    if let Some(rest) = line.strip_prefix("OS details: ") {
+        let os = rest.trim();
+        return (!os.is_empty()).then(|| (0, os.to_string()));
+    }
+
+    if let Some(rest) = line.strip_prefix("Aggressive OS guesses: ") {
+        let first = rest.split(',').next().unwrap_or(rest).trim();
+        let guess = match first.rfind(" (") {
+            Some(open) if first.ends_with(')') => first[..open].trim(),
+            _ => first,
+        };
+        return (!guess.is_empty()).then(|| (1, guess.to_string()));
+    }
+
+    if let Some(rest) = line.strip_prefix("Running: ") {
+        let os = rest.trim();
+        return (!os.is_empty()).then(|| (2, os.to_string()));
+    }
+
+    None
 }
 
 /// Read the default-route interface from `/proc/net/route` (empty on non-Linux systems).
@@ -229,6 +300,39 @@ Nmap done: 256 IP addresses (3 hosts up) scanned in 6.42 seconds
         assert_eq!(hosts[1].ip, Ipv4Addr::new(192, 168, 1, 42));
         assert!((hosts[1].rtt_secs - 0.018).abs() < 1e-9);
         assert_eq!(hosts[2].rtt_secs, 0.0);
+        assert_eq!(hosts[0].os, None);
+        assert_eq!(hosts[1].os, None);
+        assert_eq!(hosts[2].os, None);
+    }
+
+    /// Deep output maps OS lines to hosts, preferring `OS details` over guesses
+    /// and `Running`, and leaving undetected hosts with `None`.
+    #[test]
+    fn parses_os_details_from_deep_scan() {
+        let output = "\
+Nmap scan report for router.lan (192.168.1.1)
+Host is up (0.0032s latency).
+Not shown: 995 closed tcp ports (reset)
+PORT   STATE SERVICE
+22/tcp open  ssh
+Running: Linux 5.X
+OS CPE: cpe:/o:linux:linux_kernel:5
+OS details: Linux 5.4 - 5.14
+Nmap scan report for 192.168.1.42
+Host is up (0.018s latency).
+Aggressive OS guesses: Linux 5.4 (96%), Linux 5.0 (92%)
+No exact OS matches for host
+Nmap scan report for 192.168.1.99
+Host is up.
+Too many fingerprints match this host to give specific OS details
+Nmap done: 256 IP addresses (3 hosts up) scanned in 12.34 seconds
+";
+
+        let hosts = parse_nmap_output(output);
+        assert_eq!(hosts.len(), 3);
+        assert_eq!(hosts[0].os.as_deref(), Some("Linux 5.4 - 5.14"));
+        assert_eq!(hosts[1].os.as_deref(), Some("Linux 5.4"));
+        assert_eq!(hosts[2].os, None);
     }
 
     /// The local hostname is non-empty, single-line and trimmed.

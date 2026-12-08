@@ -18,9 +18,9 @@ use gtk::cairo;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{
-    Application, ApplicationWindow, Box as GtkBox, Button, DrawingArea, EventControllerMotion,
-    EventControllerScroll, EventControllerScrollFlags, GestureClick, GestureDrag, HeaderBar, Label,
-    Orientation, Spinner,
+    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DrawingArea,
+    EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, GestureClick,
+    GestureDrag, HeaderBar, Label, Orientation, Spinner,
 };
 use gtk4 as gtk;
 
@@ -65,6 +65,7 @@ struct State {
     status: Label,
     spinner: Spinner,
     scan_button: Button,
+    deep_scan: CheckButton,
     receiver: RefCell<Option<Receiver<Update>>>,
 }
 
@@ -78,6 +79,7 @@ impl State {
             self.spinner.stop();
         }
         self.scan_button.set_sensitive(!busy);
+        self.deep_scan.set_sensitive(!busy);
     }
 }
 
@@ -103,9 +105,16 @@ fn build_ui(app: &Application) {
     spinner.set_visible(false);
     spinner.set_margin_end(6);
 
+    let deep_scan = CheckButton::with_label("Deep Scan");
+    deep_scan.set_margin_end(6);
+    deep_scan.set_tooltip_text(Some(
+        "Also detect operating systems (slower, asks for privileges)",
+    ));
+
     let header = HeaderBar::new();
     header.set_title_widget(Some(&title));
     header.pack_start(&spinner);
+    header.pack_start(&deep_scan);
     header.pack_end(&scan_button);
 
     let area = DrawingArea::builder().hexpand(true).vexpand(true).build();
@@ -222,6 +231,7 @@ fn build_ui(app: &Application) {
         status,
         spinner,
         scan_button,
+        deep_scan,
         receiver: RefCell::new(None),
     });
 
@@ -239,14 +249,19 @@ fn start_scan(state: &Rc<State>) {
     }
 
     state.set_busy(true);
-    state.status.set_text("Detecting local network…");
+    let deep = state.deep_scan.is_active();
+    state.status.set_text(if deep {
+        "Requesting privileges and scanning…"
+    } else {
+        "Detecting local network…"
+    });
 
     let (sender, receiver) = channel();
     *state.receiver.borrow_mut() = Some(receiver);
 
     std::thread::spawn(move || {
         let result = scan::detect_subnet().and_then(|subnet| {
-            scan::run_scan(&subnet.cidr).map(|output| {
+            scan::run_scan(&subnet.cidr, deep).map(|output| {
                 let hosts = scan::parse_nmap_output(&output)
                     .into_iter()
                     .filter(|host| host.ip != subnet.address)
@@ -464,11 +479,14 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
             Some(name) if !name.is_empty() => name.clone(),
             _ => "(unnamed host)".to_string(),
         };
-        let lines = [
+        let mut lines = vec![
             name,
             format!("IP:  {}", host.ip),
             format!("RTT: {:.1} ms", host.rtt_secs * 1000.0),
         ];
+        if let Some(os) = &host.os {
+            lines.push(format!("OS:  {os}"));
+        }
         let dark_theme = (fr + fg + fb) / 3.0 > 0.5;
         let (background, foreground) = if dark_theme {
             ((0.09, 0.09, 0.11, 0.96), (0.96, 0.96, 0.96, 1.0))
