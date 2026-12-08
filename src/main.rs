@@ -45,6 +45,7 @@ struct Model {
 }
 
 impl Default for Model {
+    /// Initial model: no report, no error, unit zoom and no pan.
     fn default() -> Self {
         Self {
             report: RefCell::new(None),
@@ -65,6 +66,7 @@ struct State {
 }
 
 impl State {
+    /// Toggle the spinner and disable the scan button while a scan runs.
     fn set_busy(&self, busy: bool) {
         self.spinner.set_visible(busy);
         if busy {
@@ -76,12 +78,14 @@ impl State {
     }
 }
 
+/// Build the GTK application and start the main loop.
 fn main() -> glib::ExitCode {
     let app = Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
     app.run()
 }
 
+/// Construct the window, drawing area, controls and signal handlers.
 fn build_ui(app: &Application) {
     let model = Rc::new(Model::default());
 
@@ -206,6 +210,7 @@ fn build_ui(app: &Application) {
     }
 }
 
+/// Kick off a background scan and begin polling for its result.
 fn start_scan(state: &Rc<State>) {
     if state.receiver.borrow().is_some() {
         return;
@@ -233,6 +238,7 @@ fn start_scan(state: &Rc<State>) {
     poll(state.clone());
 }
 
+/// Poll the worker channel every 100 ms until the scan finishes.
 fn poll(state: Rc<State>) {
     glib::timeout_add_local(Duration::from_millis(100), move || {
         let update = {
@@ -280,6 +286,7 @@ fn poll(state: Rc<State>) {
     });
 }
 
+/// Render the radial latency map, labels and footer for the current model.
 fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model: &Model) {
     let foreground = area.style_context().color();
     let fr = foreground.red() as f64;
@@ -403,6 +410,7 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
     let _ = cr.show_text(&format!("Interface: {}", report.subnet.interface));
 }
 
+/// Draw multi-line text centered at `(x, y)` with the given color and size.
 fn draw_centered_text(
     cr: &cairo::Context,
     text: &str,

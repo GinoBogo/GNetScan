@@ -134,6 +134,7 @@ pub fn parse_nmap_output(output: &str) -> Vec<Host> {
     hosts
 }
 
+/// Parse an `Nmap scan report for ...` line into an optional name and IP.
 fn parse_report_line(line: &str) -> Option<(Option<String>, Ipv4Addr)> {
     let rest = line.strip_prefix("Nmap scan report for ")?.trim();
 
@@ -150,6 +151,7 @@ fn parse_report_line(line: &str) -> Option<(Option<String>, Ipv4Addr)> {
     rest.parse().ok().map(|ip| (None, ip))
 }
 
+/// Parse the latency value from a `Host is up (... latency).` line.
 fn parse_latency(line: &str) -> Option<f64> {
     let rest = &line[line.find('(')? + 1..];
     let value = rest.strip_suffix(" latency).")?.strip_suffix('s')?;
@@ -167,6 +169,7 @@ fn default_route_interface() -> Option<String> {
     })
 }
 
+/// Return the prefix length of a contiguous IPv4 netmask.
 fn prefix_len(netmask: Ipv4Addr) -> Option<u8> {
     let bits = u32::from(netmask);
     let ones = bits.leading_ones();
@@ -182,6 +185,7 @@ fn prefix_len(netmask: Ipv4Addr) -> Option<u8> {
 mod tests {
     use super::*;
 
+    /// Contiguous netmasks map to their prefix length; non-contiguous ones yield `None`.
     #[test]
     fn prefix_len_counts_contiguous_ones() {
         assert_eq!(prefix_len(Ipv4Addr::new(255, 255, 255, 0)), Some(24));
@@ -191,6 +195,7 @@ mod tests {
         assert_eq!(prefix_len(Ipv4Addr::new(255, 0, 255, 0)), None);
     }
 
+    /// Masking an address with its netmask clears the host bits.
     #[test]
     fn network_address_is_masked() {
         let ip = Ipv4Addr::new(192, 168, 1, 114);
@@ -201,6 +206,7 @@ mod tests {
         );
     }
 
+    /// Parses named and bare report lines, and defaults missing latency to 0.0.
     #[test]
     fn parses_nmap_text_with_and_without_names() {
         let output = "\
@@ -225,6 +231,7 @@ Nmap done: 256 IP addresses (3 hosts up) scanned in 6.42 seconds
         assert_eq!(hosts[2].rtt_secs, 0.0);
     }
 
+    /// The local hostname is non-empty, single-line and trimmed.
     #[test]
     fn local_hostname_is_non_empty_single_line() {
         let name = local_hostname();
@@ -233,6 +240,7 @@ Nmap done: 256 IP addresses (3 hosts up) scanned in 6.42 seconds
         assert_eq!(name, name.trim());
     }
 
+    /// Empty or failed nmap output produces no hosts.
     #[test]
     fn parses_empty_or_failed_output() {
         assert!(parse_nmap_output("").is_empty());

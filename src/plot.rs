@@ -57,6 +57,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    /// Test helper: a host at `127.0.0.1` with the given RTT.
     fn host(rtt_secs: f64) -> Host {
         Host {
             ip: Ipv4Addr::LOCALHOST,
@@ -65,6 +66,7 @@ mod tests {
         }
     }
 
+    /// A slower host maps to a larger radius, reaching `r_max` at the slowest RTT.
     #[test]
     fn radius_grows_with_latency() {
         let r_min = 20.0;
@@ -82,6 +84,7 @@ mod tests {
         assert!(slow / fast > 2.0);
     }
 
+    /// Zero, negative or oversized RTTs clamp to the radius bounds; empty sets are safe.
     #[test]
     fn edge_cases_are_stable() {
         assert_eq!(radius_for(0.05, 0.0, 20.0, 300.0), 20.0);
@@ -93,6 +96,7 @@ mod tests {
         assert_eq!(min_rtt(&[host(0.01), host(0.09), host(0.05)]), 0.01);
     }
 
+    /// Angles start at the top and are evenly spaced; an empty set yields 0.0.
     #[test]
     fn angles_are_evenly_spaced_from_the_top() {
         assert!((angle_for(0, 4) + FRAC_PI_2).abs() < 1e-9);
@@ -102,6 +106,7 @@ mod tests {
         assert_eq!(angle_for(0, 0), 0.0);
     }
 
+    /// Wheel direction changes zoom the right way and stays within the clamp range.
     #[test]
     fn wheel_zoom_is_directional_and_clamped() {
         assert!(zoom_by(1.0, -1.0) > 1.0);
