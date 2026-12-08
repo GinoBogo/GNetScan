@@ -65,18 +65,23 @@ pub fn parse_mac_prefixes(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Vendor for a MAC address, matched on its six-digit prefix.
+/// Vendor for a MAC address, using nmap's longest-prefix order: nine-digit
+/// (MA-S), then seven-digit (MA-M), then six-digit (MA-L) prefixes.
 pub fn vendor_for(mac: &str, prefixes: &[(String, String)]) -> Option<String> {
     let clean: String = mac
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
         .collect::<String>()
         .to_uppercase();
-    let key = clean.get(..6)?;
-    prefixes
-        .iter()
-        .find(|(prefix, _)| prefix == key)
-        .map(|(_, vendor)| vendor.clone())
+    for len in [9usize, 7, 6] {
+        if let Some(candidate) = clean.get(..len) {
+            let candidate = candidate.to_string();
+            if let Some((_, vendor)) = prefixes.iter().find(|(prefix, _)| prefix == &candidate) {
+                return Some(vendor.clone());
+            }
+        }
+    }
+    None
 }
 
 /// Human-readable OS family for an observed TTL value.
@@ -115,26 +120,13 @@ fn probe_ttl(ip: Ipv4Addr) -> Option<u8> {
     parse_ttl(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Default IPv4 gateway from the kernel route table (destination `0.0.0.0`).
-pub fn default_gateway() -> Option<Ipv4Addr> {
+/// Default IPv4 gateway from the kernel route table (destination `0.0.0.0`),
+/// scoped to the selected interface.
+pub fn default_gateway(interface: &str) -> Option<Ipv4Addr> {
     let text = std::fs::read_to_string(ROUTE_TABLE).ok()?;
-    parse_default_gateway(&text)
-}
-
-/// Pure helper: default gateway from the contents of `/proc/net/route`.
-pub fn parse_default_gateway(text: &str) -> Option<Ipv4Addr> {
-    for line in text.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 8 || fields[1] != "00000000" {
-            continue;
-        }
-        let gateway = u32::from_str_radix(fields[2], 16).ok()?;
-        if gateway == 0 {
-            return None;
-        }
-        return Some(Ipv4Addr::from(gateway.swap_bytes()));
-    }
-    None
+    let routes = crate::route::parse_routes(&text);
+    crate::route::best_default(&routes, Some(interface), true)
+        .and_then(crate::route::gateway_to_ipv4)
 }
 
 /// Resolve the `(vendor, note)` pair for a host given its ARP entry.
@@ -158,7 +150,7 @@ pub fn resolve_vendor(
     if via_gateway {
         return (None, Some(format!("via gateway/AP: {mac}")));
     }
-    let vendor = vendor_for(mac, prefixes).map(|vendor| vendor);
+    let vendor = vendor_for(mac, prefixes);
     (vendor, None)
 }
 
@@ -208,7 +200,7 @@ pub fn enrich(hosts: &mut [Host], interface: &str) {
         .map(|text| parse_mac_prefixes(&text))
         .unwrap_or_default();
 
-    let gateway_ip = default_gateway();
+    let gateway_ip = default_gateway(interface);
     let gateway_mac = gateway_ip.and_then(|ip| {
         arp.iter()
             .find(|entry| entry.ip == ip)
@@ -245,10 +237,10 @@ pub fn enrich(hosts: &mut [Host], interface: &str) {
     }
 
     for (index, host) in hosts.iter_mut().enumerate() {
-        if host.os.is_none() {
-            if let Some(ttl) = results[index] {
-                host.os_guess = Some(format!("{} (TTL {ttl})", ttl_family(ttl)));
-            }
+        if host.os.is_none()
+            && let Some(ttl) = results[index]
+        {
+            host.os_guess = Some(format!("{} (TTL {ttl})", ttl_family(ttl)));
         }
     }
 }
@@ -293,6 +285,62 @@ IP address       HW type     Flags       HW address            Mask     Device
         );
         assert_eq!(vendor_for("aa:bb:cc:dd:ee:ff", &prefixes), None);
         assert_eq!(vendor_for("short", &prefixes), None);
+    }
+
+    /// Longer nmap prefixes win over shorter OUI blocks (MA-S > MA-M > MA-L).
+    #[test]
+    fn looks_up_vendor_by_longest_prefix() {
+        let prefixes = parse_mac_prefixes(
+            "# comment line\n0055DA  Ieee Registration Authority\n0055DA0 Shinko Technos\n0055DA1 KoolPOS\n",
+        );
+        assert_eq!(
+            vendor_for("00:55:DA:05:12:34", &prefixes).as_deref(),
+            Some("Shinko Technos")
+        );
+        assert_eq!(
+            vendor_for("00:55:DA:15:12:34", &prefixes).as_deref(),
+            Some("KoolPOS")
+        );
+    }
+
+    /// A nine-digit prefix beats a seven-digit and a six-digit prefix.
+    #[test]
+    fn longest_prefix_beats_shorter_macs() {
+        let prefixes = vec![
+            ("0055DA0".to_string(), "Shinko Technos".to_string()),
+            ("0055DA051".to_string(), "Shinko Deep Vendor".to_string()),
+        ];
+        assert_eq!(
+            vendor_for("00:55:DA:05:12:34", &prefixes).as_deref(),
+            Some("Shinko Deep Vendor")
+        );
+    }
+
+    /// A seven-digit prefix beats the shorter six-digit OUI block.
+    #[test]
+    fn seven_digit_prefix_beats_six_digit_block() {
+        let prefixes = vec![
+            (
+                "0055DA".to_string(),
+                "Ieee Registration Authority".to_string(),
+            ),
+            ("0055DA0".to_string(), "Shinko Technos".to_string()),
+        ];
+        assert_eq!(
+            vendor_for("00:55:DA:05:12:34", &prefixes).as_deref(),
+            Some("Shinko Technos")
+        );
+    }
+
+    /// A six-digit match is still used when no longer assignment applies.
+    #[test]
+    fn six_digit_prefix_matches_when_no_longer_entry_applies() {
+        let prefixes = vec![("283B82".to_string(), "Some Vendor".to_string())];
+        assert_eq!(
+            vendor_for("28:3b:82:aa:bb:cc", &prefixes).as_deref(),
+            Some("Some Vendor")
+        );
+        assert_eq!(vendor_for("44:55:66:77:88:99", &prefixes), None);
     }
 
     /// TTL buckets map to the expected OS families.
@@ -357,27 +405,5 @@ IP address       HW type     Flags       HW address            Mask     Device
         );
         assert_eq!(vendor, None);
         assert!(note.as_deref().unwrap_or_default().contains("via gateway"));
-    }
-
-    /// Default gateway parsing understands the little-endian hex field.
-    #[test]
-    fn parses_default_gateway() {
-        let table_with_gw = "\
-Inter-|   Receive                                             |  Transmit
- face |bytes    packets errs drop fifo frame cnt misc    bytes    packets errs drop fifo colls frame
-   eth0:    120            8    0    0    0     8      5    0        0         0          0
-   eth0:    00000000 0101A8C0 0003     0    0    100  00000000    0      0      0
-";
-        assert_eq!(
-            parse_default_gateway(table_with_gw),
-            Some(Ipv4Addr::new(192, 168, 1, 1))
-        );
-
-        let table_no_gw = "\
-Inter-|   Receive                                             |  Transmit
- face |bytes    packets errs drop fifo frame cnt misc    bytes    packets errs drop fifo colls frame
-   eth0:    120            8    0    0    0     8      5    0        0         0          0
-";
-        assert_eq!(parse_default_gateway(table_no_gw), None);
     }
 }

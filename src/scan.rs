@@ -19,9 +19,10 @@ const OS_HOST_TIMEOUT: &str = "30s";
 pub struct Host {
     pub ip: Ipv4Addr,
     pub name: Option<String>,
-    /// Round-trip time in seconds; 0.0 when nmap reported no latency.
-    pub rtt_secs: f64,
+    /// Round-trip time in seconds; `None` when nmap reported no latency.
+    pub rtt_secs: Option<f64>,
     /// Operating system reported by deep scans (`-O`); `None` otherwise.
+    /// May contain several comma-separated perfect matches as printed by nmap.
     pub os: Option<String>,
     /// TTL-based OS family guess, filled when nmap found no OS.
     pub os_guess: Option<String>,
@@ -63,14 +64,16 @@ pub fn detect_subnet() -> Result<Subnet, String> {
         return Err("no IPv4 network interface found".to_string());
     }
 
-    if let Some(default_iface) = default_route_interface() {
-        if let Some(pos) = candidates
+    let routes = std::fs::read_to_string(crate::route::ROUTE_TABLE)
+        .map(|text| crate::route::parse_routes(&text))
+        .unwrap_or_default();
+    if let Some(default_route) = crate::route::best_default(&routes, None, false)
+        && let Some(pos) = candidates
             .iter()
-            .position(|(name, _, _)| *name == default_iface)
-        {
-            let preferred = candidates.remove(pos);
-            candidates.insert(0, preferred);
-        }
+            .position(|(name, _, _)| *name == default_route.iface)
+    {
+        let preferred = candidates.remove(pos);
+        candidates.insert(0, preferred);
     }
 
     let (interface, ip, netmask) = candidates.remove(0);
@@ -175,7 +178,7 @@ pub fn parse_nmap_output(output: &str) -> Vec<Host> {
             current = Some(Host {
                 ip,
                 name,
-                rtt_secs: 0.0,
+                rtt_secs: None,
                 os: None,
                 os_guess: None,
                 vendor: None,
@@ -183,18 +186,17 @@ pub fn parse_nmap_output(output: &str) -> Vec<Host> {
             });
             os_rank = u8::MAX;
         } else if line.starts_with("Host is up") {
-            if let Some(host) = current.as_mut() {
-                if let Some(rtt) = parse_latency(line) {
-                    host.rtt_secs = rtt;
-                }
+            if let Some(host) = current.as_mut()
+                && let Some(rtt) = parse_latency(line)
+            {
+                host.rtt_secs = Some(rtt);
             }
-        } else if let Some((rank, os)) = parse_os(line) {
-            if let Some(host) = current.as_mut() {
-                if rank < os_rank {
-                    host.os = Some(os);
-                    os_rank = rank;
-                }
-            }
+        } else if let Some((rank, os)) = parse_os(line)
+            && let Some(host) = current.as_mut()
+            && rank < os_rank
+        {
+            host.os = Some(os);
+            os_rank = rank;
         }
     }
 
@@ -209,13 +211,13 @@ pub fn parse_nmap_output(output: &str) -> Vec<Host> {
 fn parse_report_line(line: &str) -> Option<(Option<String>, Ipv4Addr)> {
     let rest = line.strip_prefix("Nmap scan report for ")?.trim();
 
-    if rest.ends_with(')') {
-        if let Some(open) = rest.rfind(" (") {
-            let name = &rest[..open];
-            let ip = &rest[open + 2..rest.len() - 1];
-            if let Ok(ip) = ip.parse() {
-                return Some((Some(name.to_string()), ip));
-            }
+    if rest.ends_with(')')
+        && let Some(open) = rest.rfind(" (")
+    {
+        let name = &rest[..open];
+        let ip_text = &rest[open + 2..rest.len() - 1];
+        if let Ok(ip) = ip_text.parse() {
+            return Some((Some(name.to_string()), ip));
         }
     }
 
@@ -226,12 +228,14 @@ fn parse_report_line(line: &str) -> Option<(Option<String>, Ipv4Addr)> {
 fn parse_latency(line: &str) -> Option<f64> {
     let rest = &line[line.find('(')? + 1..];
     let value = rest.strip_suffix(" latency).")?.strip_suffix('s')?;
-    value.trim().parse().ok()
+    let secs: f64 = value.trim().parse().ok()?;
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
 }
 
 /// Parse an OS line, returning a priority (lower wins) and the OS text.
 ///
-/// `OS details` beats `Aggressive OS guesses`, which beats `Running`.
+/// `OS details` beats `Aggressive OS guesses`, which beats `Running`, which
+/// beats `Running (JUST GUESSING)`.
 fn parse_os(line: &str) -> Option<(u8, String)> {
     if let Some(rest) = line.strip_prefix("OS details: ") {
         let os = rest.trim();
@@ -239,12 +243,13 @@ fn parse_os(line: &str) -> Option<(u8, String)> {
     }
 
     if let Some(rest) = line.strip_prefix("Aggressive OS guesses: ") {
-        let first = rest.split(',').next().unwrap_or(rest).trim();
-        let guess = match first.rfind(" (") {
-            Some(open) if first.ends_with(')') => first[..open].trim(),
-            _ => first,
-        };
-        return (!guess.is_empty()).then(|| (1, guess.to_string()));
+        let guess = first_scored_match(rest).unwrap_or(rest).trim().to_string();
+        return (!guess.is_empty()).then_some((1, guess));
+    }
+
+    if let Some(rest) = line.strip_prefix("Running (JUST GUESSING): ") {
+        let os = first_scored_match(rest).unwrap_or(rest).trim().to_string();
+        return (!os.is_empty()).then_some((3, os));
     }
 
     if let Some(rest) = line.strip_prefix("Running: ") {
@@ -255,15 +260,45 @@ fn parse_os(line: &str) -> Option<(u8, String)> {
     None
 }
 
-/// Read the default-route interface from `/proc/net/route` (empty on non-Linux systems).
-fn default_route_interface() -> Option<String> {
-    let contents = std::fs::read_to_string("/proc/net/route").ok()?;
-    contents.lines().skip(1).find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let name = fields.next()?;
-        let destination = fields.next()?;
-        (destination == "00000000").then(|| name.to_string())
-    })
+/// Find the first byte equal to `needle` at or after `from`.
+fn find_byte(bytes: &[u8], from: usize, needle: u8) -> Option<usize> {
+    bytes[from..]
+        .iter()
+        .position(|&b| b == needle)
+        .map(|p| from + p)
+}
+
+/// Extract the first complete OS match from a nmap guess line body, stripping
+/// only a trailing ` (NN%)` confidence suffix. Commas inside the match name are
+/// preserved because the boundary is located at the confidence suffix, not at
+/// the first comma.
+fn first_scored_match(rest: &str) -> Option<&str> {
+    let rest = rest.trim();
+    let bytes = rest.as_bytes();
+    let mut from = 0usize;
+    while from <= bytes.len() {
+        let Some(open) = find_byte(bytes, from, b'(') else {
+            break;
+        };
+        let Some(close) = find_byte(bytes, open + 1, b')') else {
+            from = open + 1;
+            continue;
+        };
+        let between = &rest[open + 1..close];
+        let is_scored = between.ends_with('%')
+            && !between.is_empty()
+            && between[..between.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_digit());
+        if is_scored {
+            let after_ok = close + 1 >= bytes.len() || bytes[close + 1] == b',';
+            if after_ok {
+                return Some(rest[..open].trim());
+            }
+        }
+        from = close + 1;
+    }
+    Some(rest)
 }
 
 /// Return the prefix length of a contiguous IPv4 netmask.
@@ -303,7 +338,7 @@ mod tests {
         );
     }
 
-    /// Parses named and bare report lines, and defaults missing latency to 0.0.
+    /// Parses named and bare report lines; missing latency stays `None`.
     #[test]
     fn parses_nmap_text_with_and_without_names() {
         let output = "\
@@ -321,11 +356,11 @@ Nmap done: 256 IP addresses (3 hosts up) scanned in 6.42 seconds
         assert_eq!(hosts.len(), 3);
         assert_eq!(hosts[0].name.as_deref(), Some("router.lan"));
         assert_eq!(hosts[0].ip, Ipv4Addr::new(192, 168, 1, 1));
-        assert!((hosts[0].rtt_secs - 0.0032).abs() < 1e-9);
+        assert_eq!(hosts[0].rtt_secs, Some(0.0032));
         assert_eq!(hosts[1].name, None);
         assert_eq!(hosts[1].ip, Ipv4Addr::new(192, 168, 1, 42));
-        assert!((hosts[1].rtt_secs - 0.018).abs() < 1e-9);
-        assert_eq!(hosts[2].rtt_secs, 0.0);
+        assert_eq!(hosts[1].rtt_secs, Some(0.018));
+        assert_eq!(hosts[2].rtt_secs, None);
         assert_eq!(hosts[0].os, None);
         assert_eq!(hosts[1].os, None);
         assert_eq!(hosts[2].os, None);
@@ -359,6 +394,54 @@ Nmap done: 256 IP addresses (3 hosts up) scanned in 12.34 seconds
         assert_eq!(hosts[0].os.as_deref(), Some("Linux 5.4 - 5.14"));
         assert_eq!(hosts[1].os.as_deref(), Some("Linux 5.4"));
         assert_eq!(hosts[2].os, None);
+    }
+
+    /// The first aggressive guess keeps names that contain commas.
+    #[test]
+    fn parses_first_aggressive_guess_with_comma_in_name() {
+        let (rank, os) = parse_os(
+            "Aggressive OS guesses: 3Com 4210, or Huawei Quidway S3928P-EI or S5624F switch (VRP 3.10) (96%), Linux 5.0 (92%)",
+        )
+        .unwrap();
+        assert_eq!(rank, 1);
+        assert_eq!(
+            os,
+            "3Com 4210, or Huawei Quidway S3928P-EI or S5624F switch (VRP 3.10)"
+        );
+    }
+
+    /// Plain aggressive guesses keep stripping the confidence suffix.
+    #[test]
+    fn parses_plain_aggressive_guess() {
+        let (rank, os) =
+            parse_os("Aggressive OS guesses: Linux 5.4 (96%), Linux 5.0 (92%)").unwrap();
+        assert_eq!(rank, 1);
+        assert_eq!(os, "Linux 5.4");
+    }
+
+    /// `Running (JUST GUESSING):` is recognised as an approximate OS source.
+    #[test]
+    fn parses_running_just_guessing() {
+        let (rank, os) =
+            parse_os("Running (JUST GUESSING): FreeBSD 5.X (87%), FreeBSD 6.X (86%)").unwrap();
+        assert_eq!(rank, 3);
+        assert_eq!(os, "FreeBSD 5.X");
+    }
+
+    /// Plain `Running:` still works with rank 2.
+    #[test]
+    fn parses_running() {
+        let (rank, os) = parse_os("Running: Linux 5.X").unwrap();
+        assert_eq!(rank, 2);
+        assert_eq!(os, "Linux 5.X");
+    }
+
+    /// `OS details:` keeps the full comma-joined string (documented behaviour).
+    #[test]
+    fn parses_os_details_keeps_full_string() {
+        let (rank, os) = parse_os("OS details: Linux 5.4 - 5.14, Linux 5.15").unwrap();
+        assert_eq!(rank, 0);
+        assert_eq!(os, "Linux 5.4 - 5.14, Linux 5.15");
     }
 
     /// The local hostname is non-empty, single-line and trimmed.

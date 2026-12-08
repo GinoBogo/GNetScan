@@ -21,10 +21,12 @@ hosts move toward the center.*
   closer than 92 ms).
 - Reference rings labelled in milliseconds.
 - Excludes the scanning machine's own address from the host points.
-- Status bar reports the network, host count, fastest and slowest latency.
+- Status bar reports the network, host count, fastest and slowest latency
+  (or "no latency reported" when nmap gives none).
 - Name-only labels keep the plot readable; hover a dot for a tooltip with the
-  hostname, IP, RTT and, after a deep scan, the detected OS, MAC vendor and TTL
-  family fallback when nmap cannot fingerprint the host.
+  hostname, IP, RTT and, after a deep scan, the detected OS, MAC vendor (or a
+  shared-MAC / via-gateway attribution note) and TTL family fallback when nmap
+  cannot fingerprint the host.
 - **Deep Scan** checkbox: runs `nmap -O --osscan-guess` for OS detection with a
   faster profile (`-T4`, top 200 ports, 30 s host timeout), using `pkexec` to
   request privileges when not running as root.
@@ -70,8 +72,9 @@ For development: `cargo run`.
 ## How it works
 
 - **Subnet detection** (`src/scan.rs`): enumerates interfaces with `if-addrs`,
-  prefers the default-route interface (`/proc/net/route`), masks the address
-  with the netmask and builds the CIDR.
+  prefers the interface of the best default route (`/proc/net/route`, lowest
+  metric among valid up routes), masks the address with the netmask and builds
+  the CIDR.
 - **Scanning**: spawns `nmap -sn <cidr>` on a worker thread and parses
   `Nmap scan report for …` plus `Host is up (Xs latency)` lines.
 - **Deep scan**: a single `nmap -O --osscan-guess --osscan-limit
@@ -80,10 +83,11 @@ For development: `cargo run`.
   pre-scan is used. When the process is not root, the command is launched
   through `pkexec` so polkit handles authentication. OS lines are parsed in
   priority order: `OS details`, then the first `Aggressive OS guesses` entry,
-  then `Running`.
+  then `Running`, then `Running (JUST GUESSING)`.
 - **Fallback identification** (`src/identify.rs`): for hosts without an nmap OS,
   the MAC vendor is resolved from `/proc/net/arp` plus nmap's
-  `nmap-mac-prefixes`, and a one-shot ping supplies a TTL bucket
+  `nmap-mac-prefixes` (longest-prefix match, like nmap itself), and a one-shot
+  ping supplies a TTL bucket
   (`Linux/Unix-like`, `Windows`, `Network device / embedded`). TTL probes run in
   parallel (16 workers, 1 s timeout) and are skipped for hosts nmap already
   identified, so the added wall time is about one second at most. When the ARP
@@ -117,6 +121,8 @@ For development: `cargo run`.
   and TTL lines still identify such devices (e.g. D-Link, Linux/embedded).
 - TTL guesses are unreliable across routers/NAT and with modified TCP/IP stacks,
   and hosts that block ICMP get no guess.
+- Hosts for which nmap reports no latency are drawn on the outer ring,
+  labelled "RTT: not reported", and excluded from the fastest/slowest figures.
 - Interface/route/hostname detection reads Linux `/proc` files; other platforms
   get the "This PC" fallback label.
 - The ring scale is relative to the slowest host in each scan.
@@ -131,6 +137,7 @@ For development: `cargo run`.
 | `src/scan.rs`     | Interface/subnet detection, nmap execution, parsing        |
 | `src/plot.rs`     | Radius scaling, angles, zoom math                          |
 | `src/identify.rs` | MAC vendor lookup and TTL fallback for unresolved hosts    |
+| `src/route.rs`    | Kernel route parsing and best-default-route selection        |
 | `scripts/`        | Python generator for the README screenshot                 |
 
 ## License

@@ -7,6 +7,7 @@
 
 mod identify;
 mod plot;
+mod route;
 mod scan;
 
 use std::cell::{Cell, RefCell};
@@ -279,17 +280,53 @@ fn start_scan(state: &Rc<State>) {
     poll(state.clone());
 }
 
+/// Terminal outcome of a single poll iteration.
+enum PollOutcome {
+    /// No update yet; the worker may still send.
+    Pending,
+    /// A terminal scan result arrived.
+    Finished(Result<Report, String>),
+    /// The worker dropped without sending (disconnected channel).
+    Lost,
+}
+
+/// Poll the worker channel once, classifying the outcome without touching UI state.
+fn poll_receiver(receiver: &Receiver<Update>) -> PollOutcome {
+    match receiver.try_recv() {
+        Ok(Update::Done(result)) => PollOutcome::Finished(result),
+        Err(std::sync::mpsc::TryRecvError::Empty) => PollOutcome::Pending,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => PollOutcome::Lost,
+    }
+}
+
 /// Poll the worker channel every 100 ms until the scan finishes.
 fn poll(state: Rc<State>) {
     glib::timeout_add_local(Duration::from_millis(100), move || {
-        let update = {
+        let outcome = {
             let receiver = state.receiver.borrow();
             receiver
                 .as_ref()
-                .and_then(|receiver| receiver.try_recv().ok())
+                .map(poll_receiver)
+                .unwrap_or(PollOutcome::Pending)
         };
 
-        let Some(Update::Done(result)) = update else {
+        if let PollOutcome::Pending = outcome {
+            return glib::ControlFlow::Continue;
+        }
+
+        if let PollOutcome::Lost = outcome {
+            *state.receiver.borrow_mut() = None;
+            state.set_busy(false);
+            state
+                .status
+                .set_text("Scan failed: the scan worker stopped unexpectedly");
+            *state.model.error.borrow_mut() = Some("scan worker stopped unexpectedly".to_string());
+            *state.model.report.borrow_mut() = None;
+            state.area.queue_draw();
+            return glib::ControlFlow::Break;
+        }
+
+        let PollOutcome::Finished(result) = outcome else {
             return glib::ControlFlow::Continue;
         };
 
@@ -302,14 +339,25 @@ fn poll(state: Rc<State>) {
                 let status = if count == 0 {
                     format!("{} · no hosts found", report.subnet.cidr)
                 } else {
-                    format!(
-                        "{} · {} host{} · fastest {:.1} ms · slowest {:.1} ms",
-                        report.subnet.cidr,
-                        count,
-                        if count == 1 { "" } else { "s" },
-                        plot::min_rtt(&report.hosts) * 1000.0,
-                        plot::max_rtt(&report.hosts) * 1000.0
-                    )
+                    let (fastest, slowest) =
+                        (plot::min_rtt(&report.hosts), plot::max_rtt(&report.hosts));
+                    if let (Some(fastest), Some(slowest)) = (fastest, slowest) {
+                        format!(
+                            "{} · {} host{} · fastest {:.1} ms · slowest {:.1} ms",
+                            report.subnet.cidr,
+                            count,
+                            if count == 1 { "" } else { "s" },
+                            fastest * 1000.0,
+                            slowest * 1000.0
+                        )
+                    } else {
+                        format!(
+                            "{} · {} host{} · no latency reported",
+                            report.subnet.cidr,
+                            count,
+                            if count == 1 { "" } else { "s" }
+                        )
+                    }
                 };
                 state.status.set_text(&status);
                 *state.model.error.borrow_mut() = None;
@@ -327,8 +375,45 @@ fn poll(state: Rc<State>) {
     });
 }
 
+/// Build the hover tooltip lines for a host: name, IP, RTT, OS, OS guess and
+/// the vendor (or attribution note when the MAC is shared / via gateway).
+fn tooltip_lines(host: &Host) -> Vec<String> {
+    let name = match &host.name {
+        Some(name) if !name.is_empty() => name.clone(),
+        _ => "(unnamed host)".to_string(),
+    };
+    let mut lines = vec![
+        name,
+        format!("IP:  {}", host.ip),
+        match &host.rtt_secs {
+            Some(rtt) => format!("RTT: {:.1} ms", rtt * 1000.0),
+            None => "RTT: not reported".to_string(),
+        },
+    ];
+    if let Some(os) = &host.os {
+        lines.push(format!("OS:  {os}"));
+    }
+    if let Some(guess) = &host.os_guess {
+        lines.push(format!("OS guess: {guess}"));
+    }
+    if let Some(vendor) = &host.vendor {
+        lines.push(format!("Vendor: {vendor}"));
+    }
+    if let Some(vendor_note) = &host.vendor_note {
+        let note = vendor_note.trim();
+        if !note.is_empty() {
+            lines.push(format!("Vendor note: {note}"));
+        }
+    }
+    lines
+}
+
 /// Render the radial latency map, labels and footer for the current model.
 fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model: &Model) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+
     let foreground = area.style_context().color();
     let fr = foreground.red() as f64;
     let fg = foreground.green() as f64;
@@ -344,7 +429,7 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
     let r_max = ((w.min(h) / 2.0) - margin).max(48.0) * zoom;
     let r_min = 22.0 * zoom;
 
-    let _ = cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
 
     let report = model.report.borrow();
     let Some(report) = report.as_ref() else {
@@ -352,18 +437,17 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
             Some(error) => format!("Scan failed\n{error}"),
             None => "No scan data yet\nPress Scan to start".to_string(),
         };
-        draw_centered_text(cr, &message, cx, cy, text_color, 14.0, w, h);
+        draw_centered_text(cr, &message, (cx, cy), text_color, 14.0, &Canvas { w, h });
         return;
     };
 
     let max_rtt = plot::max_rtt(&report.hosts);
-    let max_ms = max_rtt * 1000.0;
 
     // Reference rings with millisecond labels.
-    if !report.hosts.is_empty() {
+    if let Some(max_rtt) = max_rtt {
         for step in 1..=4 {
             let fraction = step as f64 / 4.0;
-            let radius = plot::radius_for(max_rtt * fraction, max_rtt, r_min, r_max);
+            let radius = plot::radius_for(max_rtt * fraction, Some(max_rtt), r_min, r_max);
             cr.set_source_rgba(fr, fg, fb, 0.16);
             cr.set_line_width(1.0);
             cr.new_path();
@@ -372,9 +456,10 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
 
             cr.set_source_rgba(fr, fg, fb, 0.45);
             cr.set_font_size(10.0);
-            let label_y = (cy - radius + 4.0).clamp(12.0, h - 4.0);
-            cr.move_to(cx + 6.0, label_y);
-            let _ = cr.show_text(&format!("{:.0} ms", max_ms * fraction));
+            if let Some(label_y) = plot::ring_label_y(cy, radius, h) {
+                cr.move_to(cx + 6.0, label_y);
+                let _ = cr.show_text(&format!("{:.0} ms", max_rtt * 1000.0 * fraction));
+            }
         }
     }
 
@@ -386,7 +471,10 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
         .enumerate()
         .filter_map(|(index, host)| {
             let angle = plot::angle_for(index, count);
-            let radius = plot::radius_for(host.rtt_secs, max_rtt, r_min, r_max);
+            let radius = match host.rtt_secs {
+                Some(rtt) => plot::radius_for(rtt, max_rtt, r_min, r_max),
+                None => r_max,
+            };
             let x = cx + radius * angle.cos();
             let y = cy + radius * angle.sin();
             ((0.0..=w).contains(&x) && (0.0..=h).contains(&y)).then_some((index, x, y))
@@ -401,7 +489,10 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
     // Rays and host dots.
     for (index, host) in report.hosts.iter().enumerate() {
         let angle = plot::angle_for(index, count);
-        let radius = plot::radius_for(host.rtt_secs, max_rtt, r_min, r_max);
+        let radius = match host.rtt_secs {
+            Some(rtt) => plot::radius_for(rtt, max_rtt, r_min, r_max),
+            None => r_max,
+        };
         let x = cx + radius * angle.cos();
         let y = cy + radius * angle.sin();
 
@@ -436,7 +527,14 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
         let label_radius = radius + 26.0;
         let label_x = cx + label_radius * angle.cos();
         let label_y = cy + label_radius * angle.sin();
-        draw_centered_text(cr, label, label_x, label_y, text_color, 11.0, w, h);
+        draw_centered_text(
+            cr,
+            label,
+            (label_x, label_y),
+            text_color,
+            11.0,
+            &Canvas { w, h },
+        );
     }
 
     // Center = this machine.
@@ -449,24 +547,20 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
     draw_centered_text(
         cr,
         &center_label,
-        cx,
-        cy + 34.0,
+        (cx, cy + 34.0),
         (fr, fg, fb, 0.75),
         11.0,
-        w,
-        h,
+        &Canvas { w, h },
     );
 
     if report.hosts.is_empty() {
         draw_centered_text(
             cr,
             "No hosts responded",
-            cx,
-            cy + 80.0,
+            (cx, cy + 80.0),
             (fr, fg, fb, 0.6),
             13.0,
-            w,
-            h,
+            &Canvas { w, h },
         );
     }
 
@@ -479,24 +573,7 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
     // Hover tooltip, drawn last so it sits on top of everything else.
     if let Some(index) = hovered {
         let host = &report.hosts[index];
-        let name = match &host.name {
-            Some(name) if !name.is_empty() => name.clone(),
-            _ => "(unnamed host)".to_string(),
-        };
-        let mut lines = vec![
-            name,
-            format!("IP:  {}", host.ip),
-            format!("RTT: {:.1} ms", host.rtt_secs * 1000.0),
-        ];
-        if let Some(os) = &host.os {
-            lines.push(format!("OS:  {os}"));
-        }
-        if let Some(guess) = &host.os_guess {
-            lines.push(format!("OS guess: {guess}"));
-        }
-        if let Some(vendor) = &host.vendor {
-            lines.push(format!("Vendor: {vendor}"));
-        }
+        let lines = tooltip_lines(host);
         let dark_theme = (fr + fg + fb) / 3.0 > 0.5;
         let (background, foreground) = if dark_theme {
             ((0.09, 0.09, 0.11, 0.96), (0.96, 0.96, 0.96, 1.0))
@@ -505,27 +582,54 @@ fn draw(area: &DrawingArea, cr: &cairo::Context, width: i32, height: i32, model:
         };
         let (cursor_x, cursor_y) = model.cursor.get().unwrap_or((cx, cy));
         draw_tooltip(
-            cr, &lines, cursor_x, cursor_y, background, foreground, 11.0, w, h,
+            cr,
+            &lines,
+            (cursor_x, cursor_y),
+            &TooltipStyle {
+                background,
+                color: foreground,
+                size: 11.0,
+            },
+            &Canvas { w, h },
         );
     }
+}
+
+/// RGBA color used by the drawing helpers.
+type Rgba = (f64, f64, f64, f64);
+
+/// Canvas dimensions for the drawing helpers.
+struct Canvas {
+    w: f64,
+    h: f64,
+}
+
+/// Tooltip styling: background, foreground and font size.
+struct TooltipStyle {
+    background: Rgba,
+    color: Rgba,
+    size: f64,
 }
 
 /// Draw a rounded tooltip box with `lines` near `(x, y)`, clamped to the canvas.
 fn draw_tooltip(
     cr: &cairo::Context,
     lines: &[String],
-    x: f64,
-    y: f64,
-    background: (f64, f64, f64, f64),
-    color: (f64, f64, f64, f64),
-    size: f64,
-    canvas_w: f64,
-    canvas_h: f64,
+    at: (f64, f64),
+    style: &TooltipStyle,
+    canvas: &Canvas,
 ) {
     if lines.is_empty() {
         return;
     }
 
+    let x = at.0;
+    let y = at.1;
+    let background = style.background;
+    let color = style.color;
+    let size = style.size;
+    let canvas_w = canvas.w;
+    let canvas_h = canvas.h;
     cr.set_font_size(size);
     let widths: Vec<f64> = lines
         .iter()
@@ -551,6 +655,8 @@ fn draw_tooltip(
     if box_y + box_h > canvas_h - 8.0 {
         box_y = (y - box_h - 16.0).max(8.0);
     }
+    let box_x = plot::fit_axis(box_x, box_w, canvas_w, 8.0);
+    let box_y = plot::fit_axis(box_y, box_h, canvas_h, 8.0);
 
     rounded_rect(cr, box_x, box_y, box_w, box_h, 6.0);
     cr.set_source_rgba(background.0, background.1, background.2, background.3);
@@ -582,14 +688,16 @@ fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64
 fn draw_centered_text(
     cr: &cairo::Context,
     text: &str,
-    x: f64,
-    y: f64,
-    color: (f64, f64, f64, f64),
+    at: (f64, f64),
+    color: Rgba,
     size: f64,
-    canvas_w: f64,
-    canvas_h: f64,
+    canvas: &Canvas,
 ) {
     let lines: Vec<&str> = text.lines().collect();
+    let x = at.0;
+    let y = at.1;
+    let canvas_w = canvas.w;
+    let canvas_h = canvas.h;
     if lines.is_empty() {
         return;
     }
@@ -622,5 +730,86 @@ fn draw_centered_text(
         let baseline = y - half_h + line_height * (index as f64 + 0.8);
         cr.move_to(x - widths[index] / 2.0, baseline);
         let _ = cr.show_text(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A worker that drops its sender without sending classifies as `Lost`.
+    #[test]
+    fn poll_receiver_classifies_disconnected_worker_as_lost() {
+        let (sender, receiver) = channel();
+        drop(sender);
+        assert!(matches!(poll_receiver(&receiver), PollOutcome::Lost));
+    }
+
+    /// A live sender with no message yet classifies as `Pending`.
+    #[test]
+    fn poll_receiver_waits_while_sender_is_alive() {
+        let (sender, receiver) = channel();
+        assert!(matches!(poll_receiver(&receiver), PollOutcome::Pending));
+        sender
+            .send(Update::Done(Err(
+                "scan worker stopped unexpectedly".to_string()
+            )))
+            .unwrap();
+        assert!(matches!(poll_receiver(&receiver), PollOutcome::Finished(_)));
+    }
+
+    /// A delivered terminal error classifies as `Finished`.
+    #[test]
+    fn poll_receiver_classifies_delivered_done_error() {
+        let (sender, receiver) = channel();
+        sender
+            .send(Update::Done(Err("nmap exited with error".to_string())))
+            .unwrap();
+        assert!(matches!(poll_receiver(&receiver), PollOutcome::Finished(_)));
+    }
+
+    /// Tooltip lines include the vendor note for shared / via-gateway MACs.
+    #[test]
+    fn tooltip_lines_includes_vendor_note() {
+        use std::net::Ipv4Addr;
+
+        let shared = Host {
+            ip: Ipv4Addr::new(192, 168, 1, 50),
+            name: Some("extender".to_string()),
+            rtt_secs: Some(0.002),
+            os: None,
+            os_guess: None,
+            vendor: None,
+            vendor_note: Some("shared MAC (AP/extender): AA:BB:CC:DD:EE:FF".to_string()),
+        };
+        let lines = tooltip_lines(&shared);
+        assert!(lines.iter().any(|l| l.contains("shared MAC")));
+        assert!(!lines.iter().any(|l| l.starts_with("Vendor:")));
+
+        let via = Host {
+            ip: Ipv4Addr::new(192, 168, 1, 20),
+            name: None,
+            rtt_secs: None,
+            os: None,
+            os_guess: None,
+            vendor: None,
+            vendor_note: Some("via gateway/AP: 28:3B:82:32:E7:E5".to_string()),
+        };
+        let lines = tooltip_lines(&via);
+        assert!(lines.iter().any(|l| l.contains("via gateway")));
+        assert!(!lines.iter().any(|l| l.starts_with("Vendor:")));
+
+        let normal = Host {
+            ip: Ipv4Addr::new(192, 168, 1, 60),
+            name: Some("router".to_string()),
+            rtt_secs: Some(0.005),
+            os: Some("Linux 5.4".to_string()),
+            os_guess: None,
+            vendor: Some("D-Link Corporation".to_string()),
+            vendor_note: None,
+        };
+        let lines = tooltip_lines(&normal);
+        assert!(lines.iter().any(|l| l.starts_with("Vendor: D-Link")));
+        assert!(!lines.iter().any(|l| l.starts_with("Vendor note:")));
     }
 }
